@@ -12,6 +12,10 @@
     <PackageReference Include="CoreWCF.Primitives" Version="1.9.0" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="8.0.1" />
     <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="8.0.1" />
+    <!-- Required for cross-framework compatibility: WcfServiceLib (net481) uses System.ServiceModel
+         attributes; System.ServiceModel.Http provides the System.ServiceModel.dll shim that makes
+         these attributes resolvable at runtime under .NET 8. -->
+    <PackageReference Include="System.ServiceModel.Http" Version="4.8.1" />
   </ItemGroup>
 
   <ItemGroup>
