@@ -1,13 +1,8 @@
 using System.Net;
-using System.Net.Sockets;
-using CoreWCF.Configuration;
-using CoreWCF.Description;
-using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using WcfServiceLib;
 using Xunit;
@@ -15,75 +10,35 @@ using Xunit;
 namespace ServiceHostConsole.Tests;
 
 /// <summary>
-/// WebApplicationFactory that starts a real Kestrel server on an ephemeral port
-/// alongside the default TestServer. WCF System.ServiceModel clients require a
-/// real TCP socket and cannot use TestServer's in-memory transport.
-///
-/// Implementation: override CreateHost to build a second, independent
-/// WebApplication on an ephemeral port (identical to Program.cs) and hold onto
-/// its address. The TestServer host is returned to satisfy WebApplicationFactory's
-/// contract; the real Kestrel host is kept alive until Dispose.
+/// WebApplicationFactory that replaces the default TestServer with a real Kestrel server
+/// bound to an OS-assigned ephemeral port. The host is built from the actual Program.cs
+/// pipeline — UseKestrel() is registered after UseTestServer() so Kestrel wins.
+/// WCF System.ServiceModel clients require a real TCP socket and cannot use TestServer.
 /// </summary>
 public class RealKestrelWebApplicationFactory : WebApplicationFactory<Program>
 {
-    private WebApplication? _kestrelApp;
-
     public string ServerAddress { get; private set; } = string.Empty;
 
     protected override IHost CreateHost(IHostBuilder builder)
     {
-        // Build the default TestServer host — required by WebApplicationFactory.
-        var testHost = builder.Build();
-        testHost.Start();
-
-        // Build a second, independent host that runs the full CoreWCF stack
-        // on a real Kestrel listener bound to an OS-assigned ephemeral port.
-        int port = GetFreePort();
-        ServerAddress = $"http://127.0.0.1:{port}";
-
-        var kestrelBuilder = WebApplication.CreateBuilder(Array.Empty<string>());
-        kestrelBuilder.Configuration["Kestrel:Endpoints:Http:Url"] = ServerAddress;
-
-        kestrelBuilder.Services.AddServiceModelServices();
-        kestrelBuilder.Services.AddServiceModelMetadata();
-        kestrelBuilder.Services.AddTransient<CalculatorService>();
-
-        _kestrelApp = kestrelBuilder.Build();
-
-        ((IApplicationBuilder)_kestrelApp).UseServiceModel(sm =>
+        // UseTestServer() was already registered by WebApplicationFactory before this call.
+        // Adding UseKestrel() last overrides it — Kestrel wins as the active server.
+        builder.ConfigureWebHost(webHostBuilder =>
         {
-            sm.AddService<CalculatorService>(opts =>
-                opts.DebugBehavior.IncludeExceptionDetailInFaults = true);
-            sm.AddServiceEndpoint<CalculatorService, ICalculatorService>(
-                new CoreWCF.BasicHttpBinding(), "CalculatorService");
+            webHostBuilder.UseKestrel(opts => opts.Listen(IPAddress.Loopback, 0));
+            // Clear the Kestrel:Endpoints config from appsettings.json so port 0 takes effect
+            webHostBuilder.UseSetting("Kestrel:Endpoints:Http:Url", "");
         });
 
-        var smb = _kestrelApp.Services.GetRequiredService<ServiceMetadataBehavior>();
-        smb.HttpGetEnabled = true;
-        smb.HttpsGetEnabled = false;
+        var host = builder.Build();
+        host.Start();
 
-        _kestrelApp.StartAsync().GetAwaiter().GetResult();
+        // Read the port that the OS assigned
+        var server = host.Services.GetRequiredService<IServer>();
+        var addresses = server.Features.Get<IServerAddressesFeature>();
+        ServerAddress = addresses!.Addresses.First();
 
-        return testHost;
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing && _kestrelApp is not null)
-        {
-            _kestrelApp.StopAsync().GetAwaiter().GetResult();
-            _kestrelApp.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        }
-        base.Dispose(disposing);
-    }
-
-    private static int GetFreePort()
-    {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
-        return port;
+        return host;
     }
 }
 
