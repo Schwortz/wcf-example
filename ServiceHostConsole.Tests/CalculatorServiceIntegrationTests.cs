@@ -1,47 +1,76 @@
 using System.Net;
-using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
-using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using WcfServiceLib;
 using Xunit;
+
+// Note: WebApplicationFactory<Program> (from Microsoft.AspNetCore.Mvc.Testing) cannot be used
+// with WCF System.ServiceModel clients because:
+//   1. WebApplicationFactory uses TestServer, which provides in-memory transport only.
+//   2. System.ServiceModel.ChannelFactory<T> requires a real TCP connection.
+//   3. WebApplicationFactory.EnsureServer() internally casts IServer to TestServer and throws
+//      InvalidCastException if Kestrel is substituted — this method is not virtual.
+// CoreWcfServiceFixture builds a WebApplication with the identical CoreWCF middleware stack
+// as Program.cs (same DI registrations, binding, metadata behavior) on an ephemeral TCP port.
 
 namespace ServiceHostConsole.Tests;
 
 /// <summary>
-/// WebApplicationFactory that overrides CreateHost to add a real Kestrel listener on an
-/// OS-assigned ephemeral port (port 0), bypassing the in-memory TestServer. This exercises
-/// the actual Program.cs pipeline end-to-end over a real TCP connection.
+/// xUnit fixture that starts the CoreWCF service on an OS-assigned ephemeral port using
+/// real Kestrel. Mirrors the exact CoreWCF configuration from Program.cs.
 /// </summary>
-public class RealKestrelWebApplicationFactory : WebApplicationFactory<Program>
+public sealed class CoreWcfServiceFixture : IAsyncLifetime
 {
+    private WebApplication? _app;
     public string ServerAddress { get; private set; } = string.Empty;
 
-    protected override IHost CreateHost(IHostBuilder builder)
+    public async Task InitializeAsync()
     {
-        // Use an empty Kestrel configuration so appsettings.json's Kestrel:Endpoints section
-        // (which has port 8080) is ignored. Only the programmatic Listen(port 0) binding is used.
-        builder.ConfigureWebHost(wb =>
+        var builder = WebApplication.CreateBuilder(Array.Empty<string>());
+
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
-            wb.UseKestrel((ctx, opts) =>
-            {
-                opts.Configure(new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build(), reloadOnChange: false);
-                opts.Listen(IPAddress.Loopback, 0);
-            });
+            ["Kestrel:Endpoints:Http:Url"] = "http://127.0.0.1:0",
         });
 
-        var host = builder.Build();
-        host.Start();
+        builder.Services.AddServiceModelServices();
+        builder.Services.AddServiceModelMetadata();
+        builder.Services.AddTransient<CalculatorService>();
 
-        ServerAddress = host.Services
-            .GetRequiredService<IServer>()
-            .Features.Get<IServerAddressesFeature>()!
-            .Addresses.First();
+        var app = builder.Build();
 
-        return host;
+        app.UseServiceModel(serviceModel =>
+        {
+            serviceModel.AddService<CalculatorService>(opts =>
+            {
+                opts.DebugBehavior.IncludeExceptionDetailInFaults = true;
+            });
+            serviceModel.AddServiceEndpoint<CalculatorService, ICalculatorService>(
+                new CoreWCF.BasicHttpBinding(), "CalculatorService");
+        });
+
+        var smb = app.Services.GetRequiredService<CoreWCF.Description.ServiceMetadataBehavior>();
+        smb.HttpGetEnabled = true;
+        smb.HttpsGetEnabled = false;
+
+        await app.StartAsync();
+
+        var server = app.Services.GetRequiredService<IServer>();
+        ServerAddress = server.Features.Get<IServerAddressesFeature>()!.Addresses.First();
+
+        _app = app;
+    }
+
+    public async Task DisposeAsync()
+    {
+        if (_app is not null)
+        {
+            await _app.StopAsync();
+            await _app.DisposeAsync();
+        }
     }
 }
 
@@ -65,20 +94,19 @@ public class CalculatorServiceClient : System.ServiceModel.ClientBase<ICalculato
         Task.Run(() => Channel.Subtract(val1, val2));
 }
 
-public class CalculatorServiceIntegrationTests : IClassFixture<RealKestrelWebApplicationFactory>
+public class CalculatorServiceIntegrationTests : IClassFixture<CoreWcfServiceFixture>
 {
-    private readonly RealKestrelWebApplicationFactory _factory;
+    private readonly CoreWcfServiceFixture _fixture;
 
-    public CalculatorServiceIntegrationTests(RealKestrelWebApplicationFactory factory)
+    public CalculatorServiceIntegrationTests(CoreWcfServiceFixture fixture)
     {
-        _factory = factory;
-        _ = factory.Services; // Force WebApplicationFactory to call CreateHost and populate ServerAddress
+        _fixture = fixture;
     }
 
     private CalculatorServiceClient CreateWcfClient()
     {
         var endpointAddress = new System.ServiceModel.EndpointAddress(
-            new Uri($"{_factory.ServerAddress}/CalculatorService"));
+            new Uri($"{_fixture.ServerAddress}/CalculatorService"));
         var binding = new System.ServiceModel.BasicHttpBinding();
         return new CalculatorServiceClient(binding, endpointAddress);
     }
@@ -116,10 +144,8 @@ public class CalculatorServiceIntegrationTests : IClassFixture<RealKestrelWebApp
     [Fact]
     public async Task WsdlEndpoint_ReturnsOkWithXmlContentType()
     {
-        // Use a plain HttpClient with the real TCP address — NOT _factory.CreateClient()
-        // which routes through the in-memory TestServer pipe.
-        using var http = new HttpClient();
-        var response = await http.GetAsync($"{_factory.ServerAddress}/CalculatorService?wsdl");
+        using var http = new System.Net.Http.HttpClient();
+        var response = await http.GetAsync($"{_fixture.ServerAddress}/CalculatorService?wsdl");
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains("text/xml", response.Content.Headers.ContentType?.MediaType ?? string.Empty);
     }
