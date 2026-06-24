@@ -22,18 +22,16 @@ public class RealKestrelWebApplicationFactory : WebApplicationFactory<Program>
 
     protected override IHost CreateHost(IHostBuilder builder)
     {
-        // Suppress the fixed port 8080 from appsettings.json so it does not conflict with
-        // the port-0 binding we add below. Setting the value to empty string removes the
-        // endpoint from the Kestrel configuration; adding it LAST ensures it wins over
-        // values already loaded from appsettings.json.
+        // Use an empty Kestrel configuration so appsettings.json's Kestrel:Endpoints section
+        // (which has port 8080) is ignored. Only the programmatic Listen(port 0) binding is used.
         builder.ConfigureWebHost(wb =>
         {
-            wb.UseSetting("Kestrel:Endpoints:Http:Url", "");
-            wb.UseKestrel(opts => opts.Listen(IPAddress.Loopback, 0));
+            wb.UseKestrel((ctx, opts) =>
+            {
+                opts.Configure(new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build(), reloadOnChange: false);
+                opts.Listen(IPAddress.Loopback, 0);
+            });
         });
-
-        builder.ConfigureAppConfiguration((_, cfg) =>
-            cfg.AddInMemoryCollection(new[] { KeyValuePair.Create<string, string?>("Kestrel:Endpoints:Http:Url", "") }));
 
         var host = builder.Build();
         host.Start();
