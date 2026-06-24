@@ -45,7 +45,7 @@ public sealed class CoreWcfServiceFixture : IAsyncLifetime
 
         var app = builder.Build();
 
-        app.UseServiceModel(serviceModel =>
+        ((IApplicationBuilder)app).UseServiceModel(serviceModel =>
         {
             serviceModel.AddService<CalculatorService>(opts =>
             {
