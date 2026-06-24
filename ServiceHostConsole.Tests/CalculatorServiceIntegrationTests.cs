@@ -1,4 +1,7 @@
 using System.Net;
+using CoreWCF;
+using CoreWCF.Configuration;
+using CoreWCF.Description;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
@@ -49,10 +52,10 @@ public sealed class CoreWcfServiceFixture : IAsyncLifetime
                 opts.DebugBehavior.IncludeExceptionDetailInFaults = true;
             });
             serviceModel.AddServiceEndpoint<CalculatorService, ICalculatorService>(
-                new CoreWCF.BasicHttpBinding(), "CalculatorService");
+                new BasicHttpBinding(), "CalculatorService");
         });
 
-        var smb = app.Services.GetRequiredService<CoreWCF.Description.ServiceMetadataBehavior>();
+        var smb = app.Services.GetRequiredService<ServiceMetadataBehavior>();
         smb.HttpGetEnabled = true;
         smb.HttpsGetEnabled = false;
 
