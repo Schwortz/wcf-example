@@ -1,37 +1,33 @@
-﻿using System;
-using System.ServiceModel;
-using System.ServiceModel.Description;
+using CoreWCF;
+using CoreWCF.Configuration;
+using CoreWCF.Description;
 using WcfServiceLib;
 
-namespace ServiceHostConsole
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddServiceModelServices();
+builder.Services.AddServiceModelMetadata();
+builder.Services.AddTransient<CalculatorService>();
+
+var app = builder.Build();
+
+app.UseServiceModel(serviceModel =>
 {
-    class Program
+    serviceModel.AddService<CalculatorService>(serviceOptions =>
     {
-        static void Main(string[] args)
-        {
-            // netsh http add urlacl url=http://+:8080/CalculatorService/ user=<DOMAIN/User>
-            
-            Uri baseAddress = new Uri("http://localhost:8080/CalculatorService");
+        serviceOptions.DebugBehavior.IncludeExceptionDetailInFaults = true;
+    });
+    serviceModel.AddServiceEndpoint<CalculatorService, ICalculatorService>(
+        new BasicHttpBinding(), "CalculatorService");
+});
 
-            // Create the ServiceHost.
-            using (ServiceHost host = new ServiceHost(typeof(CalculatorService), baseAddress))
-            {
-                ServiceMetadataBehavior smb = new ServiceMetadataBehavior
-                {
-                    HttpGetEnabled = true,
-                };
-                smb.MetadataExporter.PolicyVersion = PolicyVersion.Policy15;
-                host.Description.Behaviors.Add(smb);
+var serviceMetadataBehavior = app.Services.GetRequiredService<ServiceMetadataBehavior>();
+serviceMetadataBehavior.HttpGetEnabled = true;
+serviceMetadataBehavior.HttpsGetEnabled = false;
 
-                host.Open();
+app.Logger.LogInformation("The service is ready at http://localhost:8080/CalculatorService");
+app.Logger.LogInformation("WSDL is available at http://localhost:8080/CalculatorService?wsdl");
 
-                Console.WriteLine("The service is ready at {0}", baseAddress);
-                Console.WriteLine("Press <Enter> to stop the service.");
-                Console.ReadLine();
+await app.RunAsync();
 
-                // Close the ServiceHost.
-                host.Close();
-            }
-        }
-    }
-}
+public partial class Program { }
