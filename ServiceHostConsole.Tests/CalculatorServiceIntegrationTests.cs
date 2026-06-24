@@ -1,44 +1,75 @@
 using System.Net;
-using Microsoft.AspNetCore.Hosting;
+using CoreWCF;
+using CoreWCF.Configuration;
+using CoreWCF.Description;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
-using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using WcfServiceLib;
 using Xunit;
 
 namespace ServiceHostConsole.Tests;
 
 /// <summary>
-/// WebApplicationFactory that replaces the default TestServer with a real Kestrel server
-/// bound to an OS-assigned ephemeral port. The host is built from the actual Program.cs
-/// pipeline — UseKestrel() is registered after UseTestServer() so Kestrel wins.
-/// WCF System.ServiceModel clients require a real TCP socket and cannot use TestServer.
+/// xUnit fixture that starts the CoreWCF host on an OS-assigned ephemeral port using real
+/// Kestrel. Uses IAsyncLifetime so the host starts before any test in the class, and shuts
+/// down cleanly after all tests complete. This avoids port conflicts with any running
+/// ServiceHostConsole instance on port 8080.
 /// </summary>
-public class RealKestrelWebApplicationFactory : WebApplicationFactory<Program>
+public class CoreWcfServiceFixture : IAsyncLifetime
 {
+    private WebApplication? _app;
     public string ServerAddress { get; private set; } = string.Empty;
 
-    protected override IHost CreateHost(IHostBuilder builder)
+    public async Task InitializeAsync()
     {
-        // UseTestServer() was already registered by WebApplicationFactory before this call.
-        // Adding UseKestrel() last overrides it — Kestrel wins as the active server.
-        builder.ConfigureWebHost(webHostBuilder =>
+        var builder = WebApplication.CreateBuilder();
+
+        // Override the Kestrel endpoint configuration so we bind to an ephemeral port
+        // rather than the fixed port 8080 configured in appsettings.json.
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
-            webHostBuilder.UseKestrel(opts => opts.Listen(IPAddress.Loopback, 0));
-            // Clear the Kestrel:Endpoints config from appsettings.json so port 0 takes effect
-            webHostBuilder.UseSetting("Kestrel:Endpoints:Http:Url", "");
+            ["Kestrel:Endpoints:Http:Url"] = "http://127.0.0.1:0",
         });
 
-        var host = builder.Build();
-        host.Start();
+        builder.Services.AddServiceModelServices();
+        builder.Services.AddServiceModelMetadata();
+        builder.Services.AddTransient<CalculatorService>();
 
-        // Read the port that the OS assigned
-        var server = host.Services.GetRequiredService<IServer>();
+        var app = builder.Build();
+
+        ((Microsoft.AspNetCore.Builder.IApplicationBuilder)app).UseServiceModel(serviceModel =>
+        {
+            serviceModel.AddService<CalculatorService>(serviceOptions =>
+            {
+                serviceOptions.DebugBehavior.IncludeExceptionDetailInFaults = true;
+            });
+            serviceModel.AddServiceEndpoint<CalculatorService, ICalculatorService>(
+                new BasicHttpBinding(), "CalculatorService");
+        });
+
+        var serviceMetadataBehavior = app.Services.GetRequiredService<ServiceMetadataBehavior>();
+        serviceMetadataBehavior.HttpGetEnabled = true;
+        serviceMetadataBehavior.HttpsGetEnabled = false;
+
+        await app.StartAsync();
+
+        var server = app.Services.GetRequiredService<IServer>();
         var addresses = server.Features.Get<IServerAddressesFeature>();
         ServerAddress = addresses!.Addresses.First();
 
-        return host;
+        _app = app;
+    }
+
+    public async Task DisposeAsync()
+    {
+        if (_app != null)
+        {
+            await _app.StopAsync();
+            await _app.DisposeAsync();
+        }
     }
 }
 
@@ -62,21 +93,19 @@ public class CalculatorServiceClient : System.ServiceModel.ClientBase<ICalculato
         Task.Run(() => Channel.Subtract(val1, val2));
 }
 
-public class CalculatorServiceIntegrationTests : IClassFixture<RealKestrelWebApplicationFactory>
+public class CalculatorServiceIntegrationTests : IClassFixture<CoreWcfServiceFixture>
 {
-    private readonly RealKestrelWebApplicationFactory _factory;
+    private readonly CoreWcfServiceFixture _fixture;
 
-    public CalculatorServiceIntegrationTests(RealKestrelWebApplicationFactory factory)
+    public CalculatorServiceIntegrationTests(CoreWcfServiceFixture fixture)
     {
-        _factory = factory;
-        // Force WebApplicationFactory to initialize (calls CreateHost, starts Kestrel).
-        _ = factory.CreateClient();
+        _fixture = fixture;
     }
 
     private CalculatorServiceClient CreateWcfClient()
     {
         var endpointAddress = new System.ServiceModel.EndpointAddress(
-            new Uri($"{_factory.ServerAddress}/CalculatorService"));
+            new Uri($"{_fixture.ServerAddress}/CalculatorService"));
         var binding = new System.ServiceModel.BasicHttpBinding();
         return new CalculatorServiceClient(binding, endpointAddress);
     }
@@ -115,7 +144,7 @@ public class CalculatorServiceIntegrationTests : IClassFixture<RealKestrelWebApp
     public async Task WsdlEndpoint_ReturnsOkWithXmlContentType()
     {
         using var http = new System.Net.Http.HttpClient();
-        var response = await http.GetAsync($"{_factory.ServerAddress}/CalculatorService?wsdl");
+        var response = await http.GetAsync($"{_fixture.ServerAddress}/CalculatorService?wsdl");
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains("text/xml", response.Content.Headers.ContentType?.MediaType ?? string.Empty);
     }
