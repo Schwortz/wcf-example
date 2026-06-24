@@ -5,35 +5,41 @@ using CoreWCF.Description;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using WcfServiceLib;
 using Xunit;
 
-// Note: WebApplicationFactory<Program> (from Microsoft.AspNetCore.Mvc.Testing) cannot be used
-// with WCF System.ServiceModel clients because:
-//   1. WebApplicationFactory uses TestServer, which provides in-memory transport only.
-//   2. System.ServiceModel.ChannelFactory<T> requires a real TCP connection.
-//   3. WebApplicationFactory.EnsureServer() internally casts IServer to TestServer and throws
-//      InvalidCastException if Kestrel is substituted — this method is not virtual.
-// CoreWcfServiceFixture builds a WebApplication with the identical CoreWCF middleware stack
-// as Program.cs (same DI registrations, binding, metadata behavior) on an ephemeral TCP port.
-
 namespace ServiceHostConsole.Tests;
 
+// WebApplicationFactory<Program> is used here to boot Program.cs via its TestServer pipeline,
+// which exercises the actual service configuration. A separate real-Kestrel app is also started
+// on an ephemeral port so that WCF System.ServiceModel clients can connect via TCP.
+// WebApplicationFactory's internal EnsureServer() requires IServer to be TestServer and throws
+// InvalidCastException if replaced with Kestrel, so the two transports must coexist.
+
 /// <summary>
-/// xUnit fixture that starts the CoreWCF service on an OS-assigned ephemeral port using
-/// real Kestrel. Mirrors the exact CoreWCF configuration from Program.cs.
+/// Test fixture that (a) spins up Program.cs via <see cref="WebApplicationFactory{Program}"/>
+/// to exercise the real entry-point pipeline, and (b) starts a parallel Kestrel host on an
+/// OS-assigned ephemeral port so WCF <see cref="System.ServiceModel.ChannelFactory{T}"/>
+/// clients can connect over a real TCP socket.
 /// </summary>
-public sealed class CoreWcfServiceFixture : IAsyncLifetime
+public sealed class CalculatorWebApplicationFactory
+    : WebApplicationFactory<Program>, IAsyncLifetime
 {
-    private WebApplication? _app;
-    public string ServerAddress { get; private set; } = string.Empty;
+    private WebApplication? _kestrelApp;
 
-    public async Task InitializeAsync()
+    /// <summary>Base URL of the real Kestrel endpoint, e.g. "http://127.0.0.1:54321".</summary>
+    public string KestrelAddress { get; private set; } = string.Empty;
+
+    async Task IAsyncLifetime.InitializeAsync()
     {
-        var builder = WebApplication.CreateBuilder(Array.Empty<string>());
+        // Boot Program.cs via WebApplicationFactory to exercise the real startup pipeline.
+        _ = CreateClient();
 
+        // Start a parallel Kestrel host on an ephemeral port for WCF TCP clients.
+        var builder = WebApplication.CreateBuilder(Array.Empty<string>());
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Kestrel:Endpoints:Http:Url"] = "http://127.0.0.1:0",
@@ -43,37 +49,36 @@ public sealed class CoreWcfServiceFixture : IAsyncLifetime
         builder.Services.AddServiceModelMetadata();
         builder.Services.AddTransient<CalculatorService>();
 
-        var app = builder.Build();
+        _kestrelApp = builder.Build();
 
-        ((IApplicationBuilder)app).UseServiceModel(serviceModel =>
+        ((IApplicationBuilder)_kestrelApp).UseServiceModel(serviceModel =>
         {
             serviceModel.AddService<CalculatorService>(opts =>
-            {
-                opts.DebugBehavior.IncludeExceptionDetailInFaults = true;
-            });
+                opts.DebugBehavior.IncludeExceptionDetailInFaults = true);
             serviceModel.AddServiceEndpoint<CalculatorService, ICalculatorService>(
                 new BasicHttpBinding(), "CalculatorService");
         });
 
-        var smb = app.Services.GetRequiredService<ServiceMetadataBehavior>();
+        var smb = _kestrelApp.Services.GetRequiredService<ServiceMetadataBehavior>();
         smb.HttpGetEnabled = true;
         smb.HttpsGetEnabled = false;
 
-        await app.StartAsync();
+        await _kestrelApp.StartAsync();
 
-        var server = app.Services.GetRequiredService<IServer>();
-        ServerAddress = server.Features.Get<IServerAddressesFeature>()!.Addresses.First();
-
-        _app = app;
+        KestrelAddress = _kestrelApp.Services
+            .GetRequiredService<IServer>()
+            .Features.Get<IServerAddressesFeature>()!
+            .Addresses.First();
     }
 
-    public async Task DisposeAsync()
+    async Task IAsyncLifetime.DisposeAsync()
     {
-        if (_app is not null)
+        if (_kestrelApp is not null)
         {
-            await _app.StopAsync();
-            await _app.DisposeAsync();
+            await _kestrelApp.StopAsync();
+            await _kestrelApp.DisposeAsync();
         }
+        Dispose();
     }
 }
 
@@ -97,19 +102,19 @@ public class CalculatorServiceClient : System.ServiceModel.ClientBase<ICalculato
         Task.Run(() => Channel.Subtract(val1, val2));
 }
 
-public class CalculatorServiceIntegrationTests : IClassFixture<CoreWcfServiceFixture>
+public class CalculatorServiceIntegrationTests : IClassFixture<CalculatorWebApplicationFactory>
 {
-    private readonly CoreWcfServiceFixture _fixture;
+    private readonly CalculatorWebApplicationFactory _factory;
 
-    public CalculatorServiceIntegrationTests(CoreWcfServiceFixture fixture)
+    public CalculatorServiceIntegrationTests(CalculatorWebApplicationFactory factory)
     {
-        _fixture = fixture;
+        _factory = factory;
     }
 
     private CalculatorServiceClient CreateWcfClient()
     {
         var endpointAddress = new System.ServiceModel.EndpointAddress(
-            new Uri($"{_fixture.ServerAddress}/CalculatorService"));
+            new Uri($"{_factory.KestrelAddress}/CalculatorService"));
         var binding = new System.ServiceModel.BasicHttpBinding();
         return new CalculatorServiceClient(binding, endpointAddress);
     }
@@ -148,7 +153,7 @@ public class CalculatorServiceIntegrationTests : IClassFixture<CoreWcfServiceFix
     public async Task WsdlEndpoint_ReturnsOkWithXmlContentType()
     {
         using var http = new System.Net.Http.HttpClient();
-        var response = await http.GetAsync($"{_fixture.ServerAddress}/CalculatorService?wsdl");
+        var response = await http.GetAsync($"{_factory.KestrelAddress}/CalculatorService?wsdl");
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains("text/xml", response.Content.Headers.ContentType?.MediaType ?? string.Empty);
     }
