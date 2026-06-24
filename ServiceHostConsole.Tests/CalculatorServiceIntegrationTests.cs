@@ -74,6 +74,7 @@ public class CalculatorServiceIntegrationTests : IClassFixture<RealKestrelWebApp
     public CalculatorServiceIntegrationTests(RealKestrelWebApplicationFactory factory)
     {
         _factory = factory;
+        _ = factory.Services; // Force WebApplicationFactory to call CreateHost and populate ServerAddress
     }
 
     private CalculatorServiceClient CreateWcfClient()
